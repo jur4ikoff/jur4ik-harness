@@ -1,12 +1,15 @@
 package externalsystems
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +23,7 @@ type LiteLLM struct {
 	client  *http.Client
 }
 
-func NewLiteLLM(baseURL, model, apiKey string) *LiteLLM {
+func NewLiteLLM(baseURL, model, apiKey string) Client {
 	return &LiteLLM{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		model:   model,
@@ -29,53 +32,149 @@ func NewLiteLLM(baseURL, model, apiKey string) *LiteLLM {
 	}
 }
 
-type chatMessage struct {
-	Role    domain.Role `json:"role"`
-	Content string      `json:"content"`
-}
-
-func (l *LiteLLM) Complete(ctx context.Context, history []domain.Message) (domain.Message, error) {
-	messages := make([]chatMessage, 0, len(history))
-	for _, entry := range history {
-		messages = append(messages, chatMessage{Role: entry.Role, Content: entry.Content})
+func (l *LiteLLM) request(ctx context.Context, request domain.CompletionRequest, stream bool) (*http.Response, error) {
+	payload := chatRequest{Model: l.model, Stream: stream, ReasoningEffort: request.ReasoningEffort}
+	for _, message := range request.Messages {
+		payload.Messages = append(payload.Messages, encodeMessage(message))
 	}
-	payload := struct {
-		Model    string        `json:"model"`
-		Messages []chatMessage `json:"messages"`
-		Stream   bool          `json:"stream"`
-	}{Model: l.model, Messages: messages}
+	for _, tool := range request.Tools {
+		payload.Tools = append(payload.Tools, encodeTool(tool))
+	}
+	if stream {
+		payload.StreamOptions = map[string]bool{"include_usage": true}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return domain.Message{}, fmt.Errorf("encode LiteLLM request: %w", err)
+		return nil, fmt.Errorf("encode LiteLLM request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.baseURL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return domain.Message{}, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+l.apiKey)
 
 	resp, err := l.client.Do(req)
 	if err != nil {
-		return domain.Message{}, fmt.Errorf("LiteLLM: %w", err)
+		return nil, fmt.Errorf("LiteLLM: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("LiteLLM: %s: %s", resp.Status, data)
+	}
+	return resp, nil
+}
+
+func (l *LiteLLM) Complete(ctx context.Context, request domain.CompletionRequest) (domain.CompletionResponse, error) {
+	resp, err := l.request(ctx, request, false)
+	if err != nil {
+		return domain.CompletionResponse{}, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return domain.Message{}, fmt.Errorf("LiteLLM: %s: %s", resp.Status, data)
-	}
-
-	var result struct {
-		Choices []struct {
-			Message chatMessage `json:"message"`
-		} `json:"choices"`
-	}
+	var result chatResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return domain.Message{}, fmt.Errorf("decode LiteLLM response: %w", err)
+		return domain.CompletionResponse{}, fmt.Errorf("decode LiteLLM response: %w", err)
 	}
 	if len(result.Choices) == 0 {
-		return domain.Message{}, fmt.Errorf("LiteLLM returned no choices")
+		return domain.CompletionResponse{}, fmt.Errorf("LiteLLM returned no choices")
 	}
-	return domain.Message{Role: domain.RoleAssistant, Content: result.Choices[0].Message.Content}, nil
+	choice := result.Choices[0]
+	return domain.CompletionResponse{
+		ID: result.ID, Model: result.Model, Message: decodeMessage(choice.Message),
+		FinishReason: choice.FinishReason, Usage: result.Usage.domainUsage(), CostUSD: responseCost(resp),
+	}, nil
+}
+
+func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, emit func(string)) (domain.CompletionResponse, error) {
+	resp, err := l.request(ctx, request, true)
+	if err != nil {
+		return domain.CompletionResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	result := domain.CompletionResponse{Message: domain.Message{Role: domain.RoleAssistant}}
+	var content, reasoning strings.Builder
+	calls := make(map[int]domain.ToolCall)
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	for scanner.Scan() {
+		line, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok {
+			continue
+		}
+		line = strings.TrimSpace(line)
+		if line == "[DONE]" {
+			result.Message.Content = content.String()
+			result.Message.ReasoningContent = reasoning.String()
+			indexes := make([]int, 0, len(calls))
+			for index := range calls {
+				indexes = append(indexes, index)
+			}
+			sort.Ints(indexes)
+			for _, index := range indexes {
+				result.Message.ToolCalls = append(result.Message.ToolCalls, calls[index])
+			}
+			result.CostUSD = responseCost(resp)
+			return result, nil
+		}
+		var chunk chatResponse
+		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
+			return domain.CompletionResponse{}, fmt.Errorf("decode LiteLLM stream: %w", err)
+		}
+		if chunk.Error != nil {
+			return domain.CompletionResponse{}, fmt.Errorf("LiteLLM stream: %s", chunk.Error.Message)
+		}
+		if chunk.ID != "" {
+			result.ID = chunk.ID
+		}
+		if chunk.Model != "" {
+			result.Model = chunk.Model
+		}
+		if chunk.Usage != nil {
+			result.Usage = chunk.Usage.domainUsage()
+		}
+		for _, choice := range chunk.Choices {
+			if choice.Index != 0 {
+				continue
+			}
+			if choice.FinishReason != "" {
+				result.FinishReason = choice.FinishReason
+			}
+			delta := choice.Delta
+			reasoning.WriteString(delta.ReasoningContent)
+			if text := delta.Content; text != "" {
+				content.WriteString(text)
+				if emit != nil {
+					emit(text)
+				}
+			}
+			for _, fragment := range delta.ToolCalls {
+				call := calls[fragment.Index]
+				if fragment.ID != "" {
+					call.ID = fragment.ID
+				}
+				call.Name += fragment.Function.Name
+				call.Arguments += fragment.Function.Arguments
+				calls[fragment.Index] = call
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return domain.CompletionResponse{}, fmt.Errorf("read LiteLLM stream: %w", err)
+	}
+	return domain.CompletionResponse{}, io.ErrUnexpectedEOF
+}
+
+func responseCost(resp *http.Response) *float64 {
+	value := resp.Header.Get("x-litellm-response-cost")
+	if trailer := resp.Trailer.Get("x-litellm-response-cost"); trailer != "" {
+		value = trailer
+	}
+	cost, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return nil
+	}
+	return &cost
 }

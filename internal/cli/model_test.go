@@ -9,7 +9,6 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/jur4ikoff/jur4ik-harness.git/internal/controller"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/domain"
 )
 
@@ -21,8 +20,10 @@ func (f chatFunc) Send(ctx context.Context, prompt string) (domain.Message, erro
 
 func TestSentMessagesStayInHistory(t *testing.T) {
 	m := model{
-		ctx:    context.Background(),
-		chat:   controller.StubChat{},
+		ctx: context.Background(),
+		chat: chatFunc(func(_ context.Context, prompt string) (domain.Message, error) {
+			return domain.Message{Role: domain.RoleAssistant, Content: "Ответ-заглушка. Вы написали: " + prompt}, nil
+		}),
 		input:  textinput.New(),
 		output: viewport.New(),
 	}
@@ -81,10 +82,15 @@ func TestEscapeCancelsRequestAndIgnoresLateReply(t *testing.T) {
 	m.input.SetValue("first")
 	updated, first := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = updated.(model)
+	updated, _ = m.Update(chunkMsg{requestID: m.requestID, text: "partial answer"})
+	m = updated.(model)
+	if !strings.Contains(m.output.GetContent(), "partial answer") {
+		t.Fatal("streamed content must be visible before the final reply")
+	}
 
 	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	m = updated.(model)
-	if cmd != nil || m.cancelRequest != nil || m.status != "Запрос отменён" {
+	if cmd != nil || m.cancelRequest != nil || m.status != "Запрос отменён" || m.partial != "" {
 		t.Fatal("Escape should cancel the request and keep the TUI open")
 	}
 

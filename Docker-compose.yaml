@@ -1,10 +1,32 @@
 services:
+  litellm-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${LITELLM_DB_PASSWORD:?Set LITELLM_DB_PASSWORD in .env}
+    volumes:
+      - litellm-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   litellm:
     image: docker.litellm.ai/berriai/litellm:1.114.1
     ports:
       - "127.0.0.1:4000:4000"
     env_file:
       - .env
+    environment:
+      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD:?Set LITELLM_DB_PASSWORD in .env}@litellm-db:5432/litellm
+    depends_on:
+      litellm-db:
+        condition: service_healthy
     volumes:
       - ./chart/litellm/config.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml"]
+
+volumes:
+  litellm-data:

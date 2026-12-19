@@ -31,6 +31,11 @@ type replyMsg struct {
 	err       error
 }
 
+type chunkMsg struct {
+	requestID uint64
+	text      string
+}
+
 type model struct {
 	ctx           context.Context
 	chat          domain.Chat
@@ -39,6 +44,8 @@ type model struct {
 	messages      []domain.Message
 	requestID     uint64
 	cancelRequest context.CancelFunc
+	emit          func(tea.Msg)
+	partial       string
 	status        string
 	width         int
 	height        int
@@ -60,7 +67,10 @@ func Run(ctx context.Context, chat domain.Chat) error {
 
 	m := model{ctx: ctx, chat: chat, input: input, output: output}
 	m.resize(80, 24)
-	_, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
+	var program *tea.Program
+	m.emit = func(msg tea.Msg) { program.Send(msg) }
+	program = tea.NewProgram(m, tea.WithContext(ctx))
+	_, err := program.Run()
 	return err
 }
 
@@ -85,6 +95,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cancelRequest()
 				m.cancelRequest = nil
 				m.status = "Запрос отменён"
+				m.partial = ""
+				m.refresh()
 			}
 			return m, nil
 		case "enter":
@@ -99,9 +111,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			requestID := m.requestID
 			m.cancelRequest = cancel
 			m.status = ""
+			m.partial = ""
 			m.resize(m.width, m.height)
 			m.refresh()
 			return m, func() tea.Msg {
+				if streaming, ok := m.chat.(domain.StreamingChat); ok && m.emit != nil {
+					message, err := streaming.Stream(requestCtx, prompt, func(text string) {
+						m.emit(chunkMsg{requestID: requestID, text: text})
+					})
+					return replyMsg{requestID: requestID, message: message, err: err}
+				}
 				message, err := m.chat.Send(requestCtx, prompt)
 				return replyMsg{requestID: requestID, message: message, err: err}
 			}
@@ -110,12 +129,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.output, cmd = m.output.Update(msg)
 			return m, cmd
 		}
+	case chunkMsg:
+		if m.cancelRequest != nil && msg.requestID == m.requestID {
+			m.partial += msg.text
+			m.refresh()
+		}
+		return m, nil
 	case replyMsg:
 		if m.cancelRequest == nil || msg.requestID != m.requestID {
 			return m, nil
 		}
 		m.cancelRequest()
 		m.cancelRequest = nil
+		m.partial = ""
 		if msg.err != nil {
 			m.status = msg.err.Error()
 		} else {
@@ -154,6 +180,9 @@ func (m *model) refresh() {
 		}
 		lines = append(lines, label.Render(name)+"\n"+message.Content)
 	}
+	if m.partial != "" {
+		lines = append(lines, label.Render("jur4ik")+"\n"+m.partial)
+	}
 	m.output.SetContent(strings.Join(lines, "\n\n"))
 	m.output.GotoBottom()
 }
@@ -178,7 +207,7 @@ func (m model) View() tea.View {
 	header := m.header()
 	input := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(blue).
 		Width(m.width-2).Padding(0, 1).Render(m.input.View())
-	help := "Enter отправить   ↑↓ история   Ctrl+C выход"
+	help := "Enter отправить   /effort   ↑↓ история   Ctrl+C выход"
 	if m.cancelRequest != nil {
 		help = "Ожидание ответа...   Esc отменить"
 	} else if m.status != "" {

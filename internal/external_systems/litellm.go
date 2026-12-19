@@ -81,13 +81,15 @@ func (l *LiteLLM) Complete(ctx context.Context, request domain.CompletionRequest
 		return domain.CompletionResponse{}, fmt.Errorf("LiteLLM returned no choices")
 	}
 	choice := result.Choices[0]
+	message := decodeMessage(choice.Message)
+	message.Model = l.responseModel(resp, result.Model)
 	return domain.CompletionResponse{
-		ID: result.ID, Model: result.Model, Message: decodeMessage(choice.Message),
+		ID: result.ID, Model: result.Model, Message: message,
 		FinishReason: choice.FinishReason, Usage: result.Usage.domainUsage(), CostUSD: responseCost(resp),
 	}, nil
 }
 
-func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, emit func(string)) (domain.CompletionResponse, error) {
+func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, emit func(domain.StreamChunk)) (domain.CompletionResponse, error) {
 	resp, err := l.request(ctx, request, true)
 	if err != nil {
 		return domain.CompletionResponse{}, err
@@ -108,6 +110,7 @@ func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, 
 		if line == "[DONE]" {
 			result.Message.Content = content.String()
 			result.Message.ReasoningContent = reasoning.String()
+			result.Message.Model = l.responseModel(resp, result.Model)
 			indexes := make([]int, 0, len(calls))
 			for index := range calls {
 				indexes = append(indexes, index)
@@ -147,7 +150,7 @@ func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, 
 			if text := delta.Content; text != "" {
 				content.WriteString(text)
 				if emit != nil {
-					emit(text)
+					emit(domain.StreamChunk{Model: l.responseModel(resp, result.Model), Text: text})
 				}
 			}
 			for _, fragment := range delta.ToolCalls {
@@ -165,6 +168,16 @@ func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, 
 		return domain.CompletionResponse{}, fmt.Errorf("read LiteLLM stream: %w", err)
 	}
 	return domain.CompletionResponse{}, io.ErrUnexpectedEOF
+}
+
+func (l *LiteLLM) responseModel(resp *http.Response, reported string) string {
+	if name := resp.Header.Get("x-litellm-model-name"); name != "" {
+		return name
+	}
+	if reported != "" {
+		return reported
+	}
+	return l.model
 }
 
 func responseCost(resp *http.Response) *float64 {

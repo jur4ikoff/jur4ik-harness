@@ -11,6 +11,7 @@ import (
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/controller"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/domain"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/external_systems"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/tools"
 )
 
 func TestChatSendsMessagesThroughLiteLLM(t *testing.T) {
@@ -35,24 +36,25 @@ func TestChatSendsMessagesThroughLiteLLM(t *testing.T) {
 		}
 		requests <- payload
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-litellm-model-name", "ollama_chat/qwen3.5:9b-q4_K_M")
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"answer"}}]}`))
 	}))
 	defer server.Close()
-	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone)
+	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, tools.NewRegistry())
 	current, err := chat.Send(context.Background(), "/effort")
 	if err != nil || !strings.Contains(current.Content, "none") {
 		t.Fatalf("initial effort: %+v, %v", current, err)
 	}
 	for _, prompt := range []string{"first", "second"} {
 		if prompt == "second" {
-			changed, err := chat.Stream(context.Background(), "/effort high", func(string) {})
+			changed, err := chat.Stream(context.Background(), "/effort high", func(domain.StreamChunk) {})
 			if err != nil || !strings.Contains(changed.Content, "high") {
 				t.Fatalf("change effort: %+v, %v", changed, err)
 			}
 			_, _ = chat.Send(context.Background(), "/effort invalid")
 		}
 		reply, err := chat.Send(context.Background(), prompt)
-		if err != nil || reply.Content != "answer" || reply.Role != domain.RoleAssistant {
+		if err != nil || reply.Content != "answer" || reply.Role != domain.RoleAssistant || reply.Model != "ollama_chat/qwen3.5:9b-q4_K_M" {
 			t.Fatalf("unexpected reply: %+v, %v", reply, err)
 		}
 	}
@@ -79,17 +81,21 @@ func TestLiteLLMStreamDeliversChunks(t *testing.T) {
 			t.Errorf("unexpected streaming request: %+v, %v", payload, err)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("x-litellm-model-name", "ollama_chat/qwen3.5:9b-q4_K_M")
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"))
 		w.(http.Flusher).Flush()
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\ndata: [DONE]\n\n"))
 	}))
 	defer server.Close()
-	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone)
+	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, tools.NewRegistry())
 	var chunks []string
-	reply, err := chat.Stream(context.Background(), "hello", func(text string) {
-		chunks = append(chunks, text)
+	reply, err := chat.Stream(context.Background(), "hello", func(chunk domain.StreamChunk) {
+		if chunk.Model != "ollama_chat/qwen3.5:9b-q4_K_M" {
+			t.Errorf("unexpected chunk model %q", chunk.Model)
+		}
+		chunks = append(chunks, chunk.Text)
 	})
-	if err != nil || reply.Content != "Hello world" || len(chunks) != 2 || strings.Join(chunks, "") != reply.Content {
+	if err != nil || reply.Content != "Hello world" || reply.Model != "ollama_chat/qwen3.5:9b-q4_K_M" || len(chunks) != 2 || strings.Join(chunks, "") != reply.Content {
 		t.Fatalf("unexpected stream: %v, %v, %v", reply, chunks, err)
 	}
 }
@@ -187,5 +193,62 @@ func TestLiteLLMStreamAssemblesInterleavedToolCalls(t *testing.T) {
 	}
 	if response.CostUSD != nil {
 		t.Fatal("unreported cost must stay unknown")
+	}
+}
+
+type registeredEcho struct{}
+
+func (registeredEcho) Definition() domain.ToolDefinition {
+	return domain.ToolDefinition{
+		Name: "echo", Description: "Echo text",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`),
+	}
+}
+
+func (registeredEcho) Execute(_ context.Context, arguments json.RawMessage) (string, error) {
+	var args struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(arguments, &args); err != nil {
+		return "", err
+	}
+	return args.Text, nil
+}
+
+func TestChatSendsRegisteredToolDefinitions(t *testing.T) {
+	registry := tools.NewRegistry()
+	if err := registry.Register(registeredEcho{}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Tools []struct {
+				Type     string `json:"type"`
+				Function struct {
+					Name       string          `json:"name"`
+					Parameters json.RawMessage `json:"parameters"`
+				} `json:"function"`
+			} `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(payload.Tools) != 1 || payload.Tools[0].Type != "function" || payload.Tools[0].Function.Name != "echo" || !strings.Contains(string(payload.Tools[0].Function.Parameters), `"text"`) {
+			t.Errorf("registry tool definitions are missing: %+v", payload.Tools)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call-echo","type":"function","function":{"name":"echo","arguments":"{\"text\":\"hello\"}"}}]}}]}`))
+	}))
+	defer server.Close()
+	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, registry)
+	reply, err := chat.Send(context.Background(), "Echo hello")
+	if err != nil || len(reply.ToolCalls) != 1 {
+		t.Fatalf("missing tool call: %+v, %v", reply, err)
+	}
+	result, err := registry.Execute(context.Background(), reply.ToolCalls[0])
+	if err != nil || result.ToolCallID != "call-echo" || result.Content != "hello" {
+		t.Fatalf("unexpected tool result: %+v, %v", result, err)
 	}
 }

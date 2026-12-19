@@ -10,25 +10,38 @@ import (
 )
 
 type Chat struct {
-	client  domain.CompletionClient
+	client  domain.LLMProvider
+	tools   domain.ToolRegistry
 	mu      sync.Mutex
 	history []domain.Message
 	effort  domain.ReasoningEffort
 }
 
-func NewChat(client domain.CompletionClient, effort domain.ReasoningEffort) *Chat {
-	return &Chat{client: client, effort: effort}
+func NewChat(client domain.LLMProvider, effort domain.ReasoningEffort, tools domain.ToolRegistry) *Chat {
+	return &Chat{client: client, effort: effort, tools: tools}
+}
+
+func (c *Chat) Commands() []domain.Command {
+	return []domain.Command{{
+		Name: "/effort", Description: "Уровень рассуждений модели",
+		Options: []domain.CommandOption{
+			{Value: string(domain.EffortNone), Description: "Без рассуждений"},
+			{Value: string(domain.EffortLow), Description: "Низкий уровень"},
+			{Value: string(domain.EffortMedium), Description: "Средний уровень"},
+			{Value: string(domain.EffortHigh), Description: "Высокий уровень"},
+		},
+	}}
 }
 
 func (c *Chat) Send(ctx context.Context, prompt string) (domain.Message, error) {
 	return c.send(ctx, prompt, nil)
 }
 
-func (c *Chat) Stream(ctx context.Context, prompt string, emit func(string)) (domain.Message, error) {
+func (c *Chat) Stream(ctx context.Context, prompt string, emit func(domain.StreamChunk)) (domain.Message, error) {
 	return c.send(ctx, prompt, emit)
 }
 
-func (c *Chat) send(ctx context.Context, prompt string, emit func(string)) (domain.Message, error) {
+func (c *Chat) send(ctx context.Context, prompt string, emit func(domain.StreamChunk)) (domain.Message, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -39,7 +52,7 @@ func (c *Chat) send(ctx context.Context, prompt string, emit func(string)) (doma
 	}
 
 	messages := append(c.history, domain.Message{Role: domain.RoleUser, Content: prompt})
-	request := domain.CompletionRequest{Messages: messages, ReasoningEffort: c.effort}
+	request := domain.CompletionRequest{Messages: messages, ReasoningEffort: c.effort, Tools: c.tools.Definitions()}
 	var response domain.CompletionResponse
 	var err error
 	if emit == nil {
@@ -52,6 +65,13 @@ func (c *Chat) send(ctx context.Context, prompt string, emit func(string)) (doma
 	}
 	if err := ctx.Err(); err != nil {
 		return domain.Message{}, err
+	}
+	if response.Message.Model == "" {
+		response.Message.Model = response.Model
+	}
+	if len(response.Message.ToolCalls) > 0 {
+		// Commit the turn when its tool calls have accompanying results.
+		return response.Message, nil
 	}
 	c.history = append(messages, response.Message)
 	return response.Message, nil

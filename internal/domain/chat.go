@@ -2,7 +2,6 @@ package domain
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -18,22 +17,11 @@ const (
 
 type Message struct {
 	Role             Role
+	Model            string
 	Content          string
 	ReasoningContent string
 	ToolCalls        []ToolCall
 	ToolCallID       string
-}
-
-type ToolDefinition struct {
-	Name        string
-	Description string
-	Parameters  json.RawMessage
-}
-
-type ToolCall struct {
-	ID        string
-	Name      string
-	Arguments string
 }
 
 type Usage struct {
@@ -67,13 +55,33 @@ type CompletionResponse struct {
 	CostUSD      *float64
 }
 
+type StreamChunk struct {
+	Model string
+	Text  string
+}
+
 type Chat interface {
 	Send(ctx context.Context, prompt string) (Message, error)
 }
 
 type StreamingChat interface {
 	Chat
-	Stream(ctx context.Context, prompt string, emit func(string)) (Message, error)
+	Stream(ctx context.Context, prompt string, emit func(StreamChunk)) (Message, error)
+}
+
+type Command struct {
+	Name        string
+	Description string
+	Options     []CommandOption
+}
+
+type CommandOption struct {
+	Value       string
+	Description string
+}
+
+type CommandSource interface {
+	Commands() []Command
 }
 
 type ReasoningEffort string
@@ -95,7 +103,7 @@ func ParseReasoningEffort(value string) (ReasoningEffort, error) {
 	}
 }
 
-type CompletionClient interface {
+type LLMProvider interface {
 	Complete(ctx context.Context, request CompletionRequest) (CompletionResponse, error)
-	Stream(ctx context.Context, request CompletionRequest, emit func(string)) (CompletionResponse, error)
+	Stream(ctx context.Context, request CompletionRequest, emit func(StreamChunk)) (CompletionResponse, error)
 }

@@ -108,3 +108,22 @@ func TestEscapeCancelsRequestAndIgnoresLateReply(t *testing.T) {
 		t.Fatal("a new request must succeed after cancellation")
 	}
 }
+
+func TestAssistantLabelUsesModelName(t *testing.T) {
+	m := model{
+		modelName: "qwen-local",
+		input:     textinput.New(), output: viewport.New(),
+		messages: []domain.Message{{Role: domain.RoleAssistant, Model: "ollama_chat/qwen3.5:9b-q4_K_M", Content: "answer"}},
+		partial:  "next answer", partialModel: "ollama_chat/qwen3.5:9b-q4_K_M",
+	}
+	m.resize(80, 24)
+	m.refresh()
+	content := m.output.GetContent()
+	if strings.Count(content, "qwen3.5:9b-q4_K_M") != 2 || strings.Contains(content, "qwen-local") || strings.Contains(content, "jur4ik") {
+		t.Fatalf("unexpected assistant labels: %s", content)
+	}
+	r, g, b, _ := assistantLabel.GetForeground().RGBA()
+	if r != 0xffff || g != 0xffff || b != 0xffff {
+		t.Fatal("assistant label must be white")
+	}
+}

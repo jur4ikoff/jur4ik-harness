@@ -12,10 +12,11 @@ import (
 )
 
 var (
-	blue      = lipgloss.Color("#46f0ff")
-	lightBlue = lipgloss.Color("#BFDBFE")
-	muted     = lipgloss.Color("#7cb7bc")
-	label     = lipgloss.NewStyle().Bold(true).Foreground(blue)
+	blue           = lipgloss.Color("#46f0ff")
+	lightBlue      = lipgloss.Color("#BFDBFE")
+	muted          = lipgloss.Color("#7cb7bc")
+	label          = lipgloss.NewStyle().Bold(true).Foreground(blue)
+	assistantLabel = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF"))
 )
 
 const logo = `     _              _  _   _ _
@@ -34,24 +35,30 @@ type replyMsg struct {
 type chunkMsg struct {
 	requestID uint64
 	text      string
+	model     string
 }
 
 type model struct {
-	ctx           context.Context
-	chat          domain.Chat
-	input         textinput.Model
-	output        viewport.Model
-	messages      []domain.Message
-	requestID     uint64
-	cancelRequest context.CancelFunc
-	emit          func(tea.Msg)
-	partial       string
-	status        string
-	width         int
-	height        int
+	ctx              context.Context
+	chat             domain.Chat
+	modelName        string
+	input            textinput.Model
+	output           viewport.Model
+	messages         []domain.Message
+	requestID        uint64
+	cancelRequest    context.CancelFunc
+	emit             func(tea.Msg)
+	partial          string
+	partialModel     string
+	status           string
+	commands         []domain.Command
+	commandIndex     int
+	commandDismissed bool
+	width            int
+	height           int
 }
 
-func Run(ctx context.Context, chat domain.Chat) error {
+func Run(ctx context.Context, chat domain.Chat, modelName string) error {
 	input := textinput.New()
 	input.Prompt = "› "
 	input.Placeholder = "Напишите сообщение..."
@@ -65,7 +72,10 @@ func Run(ctx context.Context, chat domain.Chat) error {
 	output.SoftWrap = true
 	output.FillHeight = true
 
-	m := model{ctx: ctx, chat: chat, input: input, output: output}
+	m := model{ctx: ctx, chat: chat, modelName: modelName, input: input, output: output}
+	if source, ok := chat.(domain.CommandSource); ok {
+		m.commands = source.Commands()
+	}
 	m.resize(80, 24)
 	var program *tea.Program
 	m.emit = func(msg tea.Msg) { program.Send(msg) }
@@ -96,9 +106,34 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cancelRequest = nil
 				m.status = "Запрос отменён"
 				m.partial = ""
+				m.partialModel = ""
 				m.refresh()
 			}
+			m.commandDismissed = true
+			m.resize(m.width, m.height)
 			return m, nil
+		}
+		if suggestions := m.commandSuggestions(); len(suggestions) > 0 && m.commandMenuRows() > 0 {
+			switch msg.String() {
+			case "up":
+				m.commandIndex = (m.commandIndex + len(suggestions) - 1) % len(suggestions)
+				return m, nil
+			case "down":
+				m.commandIndex = (m.commandIndex + 1) % len(suggestions)
+				return m, nil
+			case "tab":
+				m.completeCommand(m.selectedCommand(suggestions))
+				return m, nil
+			case "enter":
+				selected := m.selectedCommand(suggestions)
+				if selected.hasOptions && strings.TrimSpace(m.input.Value()) != selected.value {
+					m.completeCommand(selected)
+					return m, nil
+				}
+				m.input.SetValue(selected.value)
+			}
+		}
+		switch msg.String() {
 		case "enter":
 			prompt := strings.TrimSpace(m.input.Value())
 			if prompt == "" || m.cancelRequest != nil {
@@ -106,18 +141,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.messages = append(m.messages, domain.Message{Role: domain.RoleUser, Content: prompt})
 			m.input.SetValue("")
+			m.commandIndex = 0
+			m.commandDismissed = false
 			requestCtx, cancel := context.WithCancel(m.ctx)
 			m.requestID++
 			requestID := m.requestID
 			m.cancelRequest = cancel
 			m.status = ""
 			m.partial = ""
+			m.partialModel = ""
 			m.resize(m.width, m.height)
 			m.refresh()
 			return m, func() tea.Msg {
 				if streaming, ok := m.chat.(domain.StreamingChat); ok && m.emit != nil {
-					message, err := streaming.Stream(requestCtx, prompt, func(text string) {
-						m.emit(chunkMsg{requestID: requestID, text: text})
+					message, err := streaming.Stream(requestCtx, prompt, func(chunk domain.StreamChunk) {
+						m.emit(chunkMsg{requestID: requestID, text: chunk.Text, model: chunk.Model})
 					})
 					return replyMsg{requestID: requestID, message: message, err: err}
 				}
@@ -132,6 +170,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case chunkMsg:
 		if m.cancelRequest != nil && msg.requestID == m.requestID {
 			m.partial += msg.text
+			if msg.model != "" {
+				m.partialModel = msg.model
+			}
 			m.refresh()
 		}
 		return m, nil
@@ -142,17 +183,25 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cancelRequest()
 		m.cancelRequest = nil
 		m.partial = ""
+		m.partialModel = ""
 		if msg.err != nil {
 			m.status = msg.err.Error()
 		} else {
 			m.messages = append(m.messages, msg.message)
 		}
 		m.refresh()
+		m.resize(m.width, m.height)
 		return m, nil
 	}
 
+	previous := m.input.Value()
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	if m.input.Value() != previous {
+		m.commandIndex = 0
+		m.commandDismissed = false
+		m.resize(m.width, m.height)
+	}
 	return m, cmd
 }
 
@@ -165,7 +214,11 @@ func (m *model) resize(width, height int) {
 	if header := m.header(); header != "" {
 		headerHeight = lipgloss.Height(header)
 	}
-	m.output.SetHeight(max(1, height-headerHeight-4))
+	menuHeight := 0
+	if menu := m.commandMenu(); menu != "" {
+		menuHeight = lipgloss.Height(menu)
+	}
+	m.output.SetHeight(max(1, height-headerHeight-menuHeight-4))
 	if atBottom {
 		m.output.GotoBottom()
 	}
@@ -174,17 +227,27 @@ func (m *model) resize(width, height int) {
 func (m *model) refresh() {
 	var lines []string
 	for _, message := range m.messages {
-		name := "Вы"
+		name := label.Render("Вы")
 		if message.Role == domain.RoleAssistant {
-			name = "jur4ik"
+			name = assistantLabel.Render(m.assistantName(message.Model))
 		}
-		lines = append(lines, label.Render(name)+"\n"+message.Content)
+		lines = append(lines, name+"\n"+message.Content)
 	}
 	if m.partial != "" {
-		lines = append(lines, label.Render("jur4ik")+"\n"+m.partial)
+		lines = append(lines, assistantLabel.Render(m.assistantName(m.partialModel))+"\n"+m.partial)
 	}
 	m.output.SetContent(strings.Join(lines, "\n\n"))
 	m.output.GotoBottom()
+}
+
+func (m model) assistantName(name string) string {
+	if name == "" {
+		name = m.modelName
+	}
+	if name == "" {
+		return "Ассистент"
+	}
+	return strings.TrimPrefix(strings.TrimPrefix(name, "ollama_chat/"), "ollama/")
 }
 
 func (m model) header() string {
@@ -207,15 +270,22 @@ func (m model) View() tea.View {
 	header := m.header()
 	input := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(blue).
 		Width(m.width-2).Padding(0, 1).Render(m.input.View())
-	help := "Enter отправить   /effort   ↑↓ история   Ctrl+C выход"
+	help := "Enter отправить   / команды   ↑↓ история   Ctrl+C выход"
+	menu := m.commandMenu()
 	if m.cancelRequest != nil {
 		help = "Ожидание ответа...   Esc отменить"
+	} else if menu != "" {
+		help = "↑↓ выбрать   Tab дополнить   Enter подтвердить   Esc закрыть"
 	} else if m.status != "" {
 		help = m.status + "   Enter отправить   Ctrl+C выход"
 	}
 	footer := lipgloss.NewStyle().Foreground(muted).MaxWidth(m.width).Render(help)
 	content := lipgloss.NewStyle().Padding(0, 1).Render(m.output.View())
-	parts := []string{content, input, footer}
+	parts := []string{content}
+	if menu != "" {
+		parts = append(parts, menu)
+	}
+	parts = append(parts, input, footer)
 	if header != "" {
 		parts = append([]string{header}, parts...)
 	}

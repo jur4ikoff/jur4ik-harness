@@ -36,6 +36,7 @@ type chunkMsg struct {
 	requestID uint64
 	text      string
 	model     string
+	tool      string
 }
 
 type model struct {
@@ -155,7 +156,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, func() tea.Msg {
 				if streaming, ok := m.chat.(domain.StreamingChat); ok && m.emit != nil {
 					message, err := streaming.Stream(requestCtx, prompt, func(chunk domain.StreamChunk) {
-						m.emit(chunkMsg{requestID: requestID, text: chunk.Text, model: chunk.Model})
+						event := chunkMsg{requestID: requestID, text: chunk.Text, model: chunk.Model}
+						if chunk.ToolCall != nil {
+							event.tool = chunk.ToolCall.Name
+						}
+						m.emit(event)
 					})
 					return replyMsg{requestID: requestID, message: message, err: err}
 				}
@@ -169,9 +174,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case chunkMsg:
 		if m.cancelRequest != nil && msg.requestID == m.requestID {
-			m.partial += msg.text
-			if msg.model != "" {
-				m.partialModel = msg.model
+			if msg.tool != "" {
+				m.partial = ""
+				m.partialModel = ""
+				m.status = "Инструмент: " + msg.tool
+			} else {
+				m.status = ""
+				m.partial += msg.text
+				if msg.model != "" {
+					m.partialModel = msg.model
+				}
 			}
 			m.refresh()
 		}
@@ -184,6 +196,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cancelRequest = nil
 		m.partial = ""
 		m.partialModel = ""
+		m.status = ""
 		if msg.err != nil {
 			m.status = msg.err.Error()
 		} else {
@@ -274,6 +287,9 @@ func (m model) View() tea.View {
 	menu := m.commandMenu()
 	if m.cancelRequest != nil {
 		help = "Ожидание ответа...   Esc отменить"
+		if m.status != "" {
+			help = m.status + "   Esc отменить"
+		}
 	} else if menu != "" {
 		help = "↑↓ выбрать   Tab дополнить   Enter подтвердить   Esc закрыть"
 	} else if m.status != "" {

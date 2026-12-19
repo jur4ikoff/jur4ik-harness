@@ -56,8 +56,9 @@ type CompletionResponse struct {
 }
 
 type StreamChunk struct {
-	Model string
-	Text  string
+	Model    string
+	Text     string
+	ToolCall *ToolCall
 }
 
 type Chat interface {

@@ -6,19 +6,19 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/agent"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/domain"
 )
 
 type Chat struct {
-	client  domain.LLMProvider
-	tools   domain.ToolRegistry
+	loop    *agent.Loop
 	mu      sync.Mutex
 	history []domain.Message
 	effort  domain.ReasoningEffort
 }
 
-func NewChat(client domain.LLMProvider, effort domain.ReasoningEffort, tools domain.ToolRegistry) *Chat {
-	return &Chat{client: client, effort: effort, tools: tools}
+func NewChat(client domain.LLMProvider, effort domain.ReasoningEffort, tools domain.ToolRegistry, maxIterations int) *Chat {
+	return &Chat{loop: agent.NewLoop(client, tools, maxIterations), effort: effort}
 }
 
 func (c *Chat) Commands() []domain.Command {
@@ -52,29 +52,15 @@ func (c *Chat) send(ctx context.Context, prompt string, emit func(domain.StreamC
 	}
 
 	messages := append(c.history, domain.Message{Role: domain.RoleUser, Content: prompt})
-	request := domain.CompletionRequest{Messages: messages, ReasoningEffort: c.effort, Tools: c.tools.Definitions()}
-	var response domain.CompletionResponse
-	var err error
-	if emit == nil {
-		response, err = c.client.Complete(ctx, request)
-	} else {
-		response, err = c.client.Stream(ctx, request, emit)
+	request := domain.CompletionRequest{Messages: messages, ReasoningEffort: c.effort}
+	result, err := c.loop.Run(ctx, request, emit)
+	if result.History != nil {
+		c.history = result.History
 	}
 	if err != nil {
 		return domain.Message{}, err
 	}
-	if err := ctx.Err(); err != nil {
-		return domain.Message{}, err
-	}
-	if response.Message.Model == "" {
-		response.Message.Model = response.Model
-	}
-	if len(response.Message.ToolCalls) > 0 {
-		// Commit the turn when its tool calls have accompanying results.
-		return response.Message, nil
-	}
-	c.history = append(messages, response.Message)
-	return response.Message, nil
+	return result.Reply, nil
 }
 
 func (c *Chat) effortCommand(args []string) domain.Message {

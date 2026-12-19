@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/agent"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/controller"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/domain"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/external_systems"
@@ -40,7 +41,7 @@ func TestChatSendsMessagesThroughLiteLLM(t *testing.T) {
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"answer"}}]}`))
 	}))
 	defer server.Close()
-	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, tools.NewRegistry())
+	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, tools.NewRegistry(), agent.DefaultMaxIterations)
 	current, err := chat.Send(context.Background(), "/effort")
 	if err != nil || !strings.Contains(current.Content, "none") {
 		t.Fatalf("initial effort: %+v, %v", current, err)
@@ -87,7 +88,7 @@ func TestLiteLLMStreamDeliversChunks(t *testing.T) {
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\ndata: [DONE]\n\n"))
 	}))
 	defer server.Close()
-	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, tools.NewRegistry())
+	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, tools.NewRegistry(), agent.DefaultMaxIterations)
 	var chunks []string
 	reply, err := chat.Stream(context.Background(), "hello", func(chunk domain.StreamChunk) {
 		if chunk.Model != "ollama_chat/qwen3.5:9b-q4_K_M" {
@@ -222,6 +223,11 @@ func TestChatSendsRegisteredToolDefinitions(t *testing.T) {
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
+			Messages []struct {
+				Role       string `json:"role"`
+				Content    string `json:"content"`
+				ToolCallID string `json:"tool_call_id"`
+			} `json:"messages"`
 			Tools []struct {
 				Type     string `json:"type"`
 				Function struct {
@@ -239,16 +245,20 @@ func TestChatSendsRegisteredToolDefinitions(t *testing.T) {
 			t.Errorf("registry tool definitions are missing: %+v", payload.Tools)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if len(payload.Messages) > 1 {
+			result := payload.Messages[len(payload.Messages)-1]
+			if result.Role != "tool" || result.ToolCallID != "call-echo" || result.Content != "hello" {
+				t.Errorf("unexpected tool result: %+v", result)
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Echoed hello"}}]}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call-echo","type":"function","function":{"name":"echo","arguments":"{\"text\":\"hello\"}"}}]}}]}`))
 	}))
 	defer server.Close()
-	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, registry)
+	chat := controller.NewChat(externalsystems.NewLiteLLM(server.URL, "qwen-local", "sk-test"), domain.EffortNone, registry, agent.DefaultMaxIterations)
 	reply, err := chat.Send(context.Background(), "Echo hello")
-	if err != nil || len(reply.ToolCalls) != 1 {
-		t.Fatalf("missing tool call: %+v, %v", reply, err)
-	}
-	result, err := registry.Execute(context.Background(), reply.ToolCalls[0])
-	if err != nil || result.ToolCallID != "call-echo" || result.Content != "hello" {
-		t.Fatalf("unexpected tool result: %+v, %v", result, err)
+	if err != nil || reply.Content != "Echoed hello" || len(reply.ToolCalls) != 0 {
+		t.Fatalf("agent did not complete the tool round trip: %+v, %v", reply, err)
 	}
 }

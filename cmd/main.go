@@ -4,8 +4,10 @@ import (
 	"context"
 	"log"
 	"os"
+	"strconv"
 
 	"github.com/joho/godotenv"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/agent"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/cli"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/controller"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/domain"
@@ -32,7 +34,14 @@ func main() {
 		log.Fatal(err)
 	}
 	registry := tools.NewRegistry()
-	chat := controller.NewChat(client, effort, registry)
+	if err := registry.Register(tools.CurrentTime{}); err != nil {
+		log.Fatal(err)
+	}
+	maxIterations, err := strconv.Atoi(envOr("AGENT_MAX_ITERATIONS", strconv.Itoa(agent.DefaultMaxIterations)))
+	if err != nil || maxIterations <= 0 {
+		log.Fatal("AGENT_MAX_ITERATIONS must be a positive integer")
+	}
+	chat := controller.NewChat(client, effort, registry, maxIterations)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

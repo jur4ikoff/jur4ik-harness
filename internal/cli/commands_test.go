@@ -9,13 +9,14 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/agent"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/controller"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/domain"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/tools"
 )
 
 func TestCommandSearchAndSelection(t *testing.T) {
-	chat := controller.NewChat(nil, domain.EffortNone, tools.NewRegistry())
+	chat := controller.NewChat(nil, domain.EffortNone, tools.NewRegistry(), agent.DefaultMaxIterations)
 	m := model{
 		ctx: context.Background(), chat: chat, commands: chat.Commands(),
 		input: textinput.New(), output: viewport.New(),

@@ -1,0 +1,104 @@
+package cli
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/controller"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/domain"
+)
+
+type chatFunc func(context.Context, string) (domain.Message, error)
+
+func (f chatFunc) Send(ctx context.Context, prompt string) (domain.Message, error) {
+	return f(ctx, prompt)
+}
+
+func TestSentMessagesStayInHistory(t *testing.T) {
+	m := model{
+		ctx:    context.Background(),
+		chat:   controller.StubChat{},
+		input:  textinput.New(),
+		output: viewport.New(),
+	}
+	m.output.SoftWrap = true
+	m.output.FillHeight = true
+	m.resize(80, 24)
+	if !strings.Contains(m.View().Content, "(_) _   _ _ __") {
+		t.Fatal("the ASCII logo should be visible before the first message")
+	}
+
+	for _, prompt := range []string{"first message", "second message"} {
+		m.input.SetValue(prompt)
+		updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		m = updated.(model)
+		if m.header() != "" || strings.Contains(m.View().Content, "(_) _   _ _ __") || m.output.Height() != m.height-4 {
+			t.Fatal("the logo must disappear and free space for chat when sending")
+		}
+		if m.input.Value() != "" || len(m.messages) == 0 {
+			t.Fatal("sending must clear the input and retain the message")
+		}
+		if strings.Contains(m.input.View(), prompt) {
+			t.Fatal("submitted message is still visible in the input")
+		}
+		if !strings.Contains(m.output.GetContent(), prompt) {
+			t.Fatalf("sent message %q is missing before the reply", prompt)
+		}
+		updated, _ = m.Update(cmd())
+		m = updated.(model)
+	}
+
+	view := m.View().Content
+	if got := lipgloss.Height(view); got > m.height {
+		t.Fatalf("view height %d exceeds terminal height %d", got, m.height)
+	}
+	for _, prompt := range []string{"first message", "second message"} {
+		if !strings.Contains(view, prompt) || !strings.Contains(view, "Ответ-заглушка. Вы написали: "+prompt) {
+			t.Fatalf("dialogue history does not contain %q", prompt)
+		}
+	}
+}
+
+func TestEscapeCancelsRequestAndIgnoresLateReply(t *testing.T) {
+	var cancelled bool
+	m := model{
+		ctx: context.Background(),
+		chat: chatFunc(func(ctx context.Context, prompt string) (domain.Message, error) {
+			if prompt == "first" {
+				cancelled = ctx.Err() == context.Canceled
+			}
+			return domain.Message{Role: domain.RoleAssistant, Content: "reply to " + prompt}, nil
+		}),
+		input:  textinput.New(),
+		output: viewport.New(),
+	}
+	m.resize(80, 24)
+	m.input.SetValue("first")
+	updated, first := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(model)
+
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m = updated.(model)
+	if cmd != nil || m.cancelRequest != nil || m.status != "Запрос отменён" {
+		t.Fatal("Escape should cancel the request and keep the TUI open")
+	}
+
+	m.input.SetValue("second")
+	updated, second := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(model)
+	updated, _ = m.Update(first())
+	m = updated.(model)
+	if !cancelled || m.cancelRequest == nil || len(m.messages) != 2 {
+		t.Fatal("late response from a cancelled request must be ignored")
+	}
+	updated, _ = m.Update(second())
+	m = updated.(model)
+	if m.cancelRequest != nil || len(m.messages) != 3 || m.messages[2].Content != "reply to second" {
+		t.Fatal("a new request must succeed after cancellation")
+	}
+}

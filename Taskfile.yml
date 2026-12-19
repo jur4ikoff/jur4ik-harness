@@ -2,12 +2,42 @@
 
 version: '3'
 
-vars:
-  GREETING: Hello, world!
+env:
+  LLM_MODEL: qwen3.5:9b-q4_K_M
+  GODEBUG: netdns=go
+  OLLAMA_HOST: 127.0.0.1:11434
+  OLLAMA_CONTEXT_LENGTH: '8192'
+  OLLAMA_NUM_PARALLEL: '1'
+  OLLAMA_MAX_LOADED_MODELS: '1'
 
 tasks:
   default:
-    desc: Print a greeting message
     cmds:
-      - echo "{{.GREETING}}"
+      - task --list
     silent: true
+
+  build:
+    desc: Build the jur4ik executable
+    cmds:
+      - mkdir -p bin
+      - go build -o bin/app ./cmd
+
+  llm-up:
+    desc: Download the configured model if needed and start Ollama
+    preconditions:
+      - sh: command -v ollama
+        msg: Install Ollama first (brew install ollama)
+    cmds:
+      - >-
+        sh scripts/with-ollama.sh --detach
+        curl --fail --silent --show-error --max-time 120
+        "http://$OLLAMA_HOST/api/generate"
+        -H 'Content-Type: application/json'
+        -d "{\"model\":\"$LLM_MODEL\",\"options\":{\"num_ctx\":$OLLAMA_CONTEXT_LENGTH},\"stream\":false}"
+        >/dev/null
+
+  up:
+    desc: Start Ollama and LiteLLM
+    deps: [llm-up]
+    cmds:
+      - docker compose -f Docker-compose.yaml up -d litellm

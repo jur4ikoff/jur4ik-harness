@@ -19,13 +19,13 @@ type Result struct {
 }
 
 type Loop struct {
-	client        domain.LLMProvider
+	llmClient     domain.LLMProvider
 	tools         domain.ToolRegistry
 	maxIterations int
 }
 
 func NewLoop(client domain.LLMProvider, tools domain.ToolRegistry, maxIterations int) *Loop {
-	return &Loop{client: client, tools: tools, maxIterations: maxIterations}
+	return &Loop{llmClient: client, tools: tools, maxIterations: maxIterations}
 }
 
 func (l *Loop) Run(ctx context.Context, request domain.CompletionRequest, emit func(domain.StreamChunk)) (Result, error) {
@@ -40,9 +40,9 @@ func (l *Loop) Run(ctx context.Context, request domain.CompletionRequest, emit f
 		var response domain.CompletionResponse
 		var err error
 		if emit == nil {
-			response, err = l.client.Complete(ctx, request)
+			response, err = l.llmClient.Complete(ctx, request)
 		} else {
-			response, err = l.client.Stream(ctx, request, emit)
+			response, err = l.llmClient.Stream(ctx, request, emit)
 		}
 		if err != nil {
 			return result, err

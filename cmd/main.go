@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 
 	"github.com/joho/godotenv"
@@ -37,11 +38,22 @@ func main() {
 	if err := registry.Register(tools.CurrentTime{}); err != nil {
 		log.Fatal(err)
 	}
+	for _, name := range []string{"read_file", "write_file", "edit_file", "list_directory", "shell"} {
+		if err := registry.Register(tools.WorkspaceTool{Name: name, Dir: "."}); err != nil {
+			log.Fatal(err)
+		}
+	}
+	skillsRoot := envOr("AGENT_SKILLS_DIR", filepath.Join(envOr("AGENT_WORKSPACE_ROOT", "."), ".agents", "skills"))
+	if err := registry.Register(tools.LoadSkill{Root: skillsRoot}); err != nil {
+		log.Fatal(err)
+	}
 	maxIterations, err := strconv.Atoi(envOr("AGENT_MAX_ITERATIONS", strconv.Itoa(agent.DefaultMaxIterations)))
 	if err != nil || maxIterations <= 0 {
 		log.Fatal("AGENT_MAX_ITERATIONS must be a positive integer")
 	}
 	chat := controller.NewChat(client, effort, registry, maxIterations)
+	chat.SetWorkspace(envOr("AGENT_WORKSPACE_ROOT", "."), ".")
+	chat.SetSkillsRoot(skillsRoot)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -2,6 +2,7 @@ package controller_test
 
 import (
 	"context"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/storage"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,6 +82,9 @@ func TestChatIncludesCurrentInstructionsAndSkillCatalog(t *testing.T) {
 
 type memoryHistory struct{ messages []domain.Message }
 
+func (s *memoryHistory) Sessions(context.Context) ([]domain.SessionInfo, error) {
+	return []domain.SessionInfo{{ID: "session"}}, nil
+}
 func (s *memoryHistory) Load(_ context.Context, _ string) ([]domain.Message, error) {
 	return append([]domain.Message(nil), s.messages...), nil
 }
@@ -157,5 +161,49 @@ func TestModelCommandSelectsRoute(t *testing.T) {
 	}
 	if model.requests[1].Model != "chatgpt-subscription" {
 		t.Fatal("invalid model changed selection")
+	}
+}
+
+func TestSessionSwitchChangesModelHistory(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "chat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	model := &captureModel{}
+	chat := controller.NewChat(model, domain.EffortNone, tools.NewRegistry(), 2)
+	if err = chat.SetPersistence(ctx, store, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = chat.Send(ctx, "first question"); err != nil {
+		t.Fatal(err)
+	}
+	id, err := chat.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = chat.Send(ctx, "second question"); err != nil {
+		t.Fatal(err)
+	}
+	if len(model.requests[1].Messages) != 1 || model.requests[1].Messages[0].Content != "second question" {
+		t.Fatalf("history leaked: %+v", model.requests[1].Messages)
+	}
+	if _, err = chat.SwitchSession(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = chat.Send(ctx, "continue"); err != nil {
+		t.Fatal(err)
+	}
+	msgs := model.requests[2].Messages
+	if len(msgs) != 3 || msgs[0].Content != "first question" || msgs[2].Content != "continue" {
+		t.Fatalf("wrong history %+v", msgs)
+	}
+	if _, err = chat.SwitchSession(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	_, history := chat.History()
+	if len(history) != 2 || history[0].Content != "second question" {
+		t.Fatalf("wrong restored history %+v", history)
 	}
 }

@@ -115,3 +115,27 @@ type LLMProvider interface {
 type Embedder interface {
 	Embed(context.Context, string, string) ([]float64, error)
 }
+
+// SessionInfo describes a persisted conversation.
+type SessionInfo struct {
+	ID           string
+	CreatedAt    string
+	MessageCount int
+}
+
+type SessionHistory interface {
+	History() (string, []Message)
+	Sessions(context.Context) ([]SessionInfo, error)
+	SwitchSession(context.Context, string) ([]Message, error)
+	NewSession(context.Context) (string, error)
+}
+
+type sessionContextKey struct{}
+
+func WithSession(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, sessionContextKey{}, id)
+}
+func SessionFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(sessionContextKey{}).(string)
+	return id
+}

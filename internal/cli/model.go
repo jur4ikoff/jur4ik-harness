@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
@@ -45,6 +46,7 @@ type model struct {
 	ctx              context.Context
 	chat             domain.Chat
 	modelName        string
+	sessionID        string
 	input            textinput.Model
 	output           viewport.Model
 	messages         []domain.Message
@@ -79,7 +81,15 @@ func Run(ctx context.Context, chat domain.Chat, modelName string) error {
 	if source, ok := chat.(domain.CommandSource); ok {
 		m.commands = source.Commands()
 	}
+	if sessions, ok := chat.(domain.SessionHistory); ok {
+		id, history := sessions.History()
+		m.sessionID = id
+		m.messages = visibleHistory(history)
+		m.commands = append(m.commands, domain.Command{Name: "/sessions", Description: "История сессий"}, domain.Command{Name: "/session", Description: "Переключить сессию"}, domain.Command{Name: "/new", Description: "Новая сессия"})
+		m.updateSessionOptions(sessions)
+	}
 	m.resize(80, 24)
+	m.refresh()
 	var program *tea.Program
 	m.emit = func(msg tea.Msg) { program.Send(msg) }
 	program = tea.NewProgram(m, tea.WithContext(ctx))
@@ -141,6 +151,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			prompt := strings.TrimSpace(m.input.Value())
 			if prompt == "" || m.cancelRequest != nil {
 				return m, nil
+			}
+			if sessions, ok := m.chat.(domain.SessionHistory); ok {
+				if handled := m.handleSessionCommand(sessions, prompt); handled {
+					m.input.SetValue("")
+					m.commandIndex = 0
+					m.commandDismissed = false
+					m.resize(m.width, m.height)
+					m.refresh()
+					return m, nil
+				}
 			}
 			m.messages = append(m.messages, domain.Message{Role: domain.RoleUser, Content: prompt})
 			m.input.SetValue("")
@@ -315,4 +335,100 @@ func (m model) View() tea.View {
 	view.AltScreen = true
 	view.WindowTitle = "jur4ik"
 	return view
+}
+
+// visibleHistory excludes tool protocol messages and empty tool-call messages.
+func visibleHistory(history []domain.Message) []domain.Message {
+	var result []domain.Message
+	for _, msg := range history {
+		if (msg.Role == domain.RoleUser || msg.Role == domain.RoleAssistant) && strings.TrimSpace(msg.Content) != "" {
+			result = append(result, msg)
+		}
+	}
+	return result
+}
+func (m *model) updateSessionOptions(service domain.SessionHistory) {
+	sessions, err := service.Sessions(m.ctx)
+	if err != nil {
+		return
+	}
+	for i := range m.commands {
+		if m.commands[i].Name == "/session" {
+			options := make([]domain.CommandOption, 0, len(sessions))
+			for _, s := range sessions {
+				options = append(options, domain.CommandOption{Value: s.ID, Description: fmt.Sprintf("сообщений: %d", s.MessageCount)})
+			}
+			m.commands[i].Options = options
+			return
+		}
+	}
+}
+func (m *model) handleSessionCommand(service domain.SessionHistory, prompt string) bool {
+	fields := strings.Fields(prompt)
+	if len(fields) == 0 {
+		return false
+	}
+	if fields[0] != "/sessions" && fields[0] != "/session" && fields[0] != "/new" {
+		return false
+	}
+	show := func(role domain.Role, text string) {
+		m.messages = append(m.messages, domain.Message{Role: role, Content: text})
+	}
+	switch fields[0] {
+	case "/sessions":
+		show(domain.RoleUser, prompt)
+		if len(fields) != 1 {
+			show(domain.RoleAssistant, "Использование: /sessions")
+			return true
+		}
+		sessions, err := service.Sessions(m.ctx)
+		if err != nil {
+			show(domain.Role("error"), err.Error())
+			return true
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Текущая сессия: %s\nСессии:", m.sessionID)
+		for _, session := range sessions {
+			marker := ""
+			if session.ID == m.sessionID {
+				marker = " (текущая)"
+			}
+			fmt.Fprintf(&b, "\n%s%s — сообщений: %d", session.ID, marker, session.MessageCount)
+		}
+		b.WriteString("\nПереключение: /session <идентификатор>; новая сессия: /new")
+		show(domain.RoleAssistant, b.String())
+	case "/session":
+		if len(fields) != 2 {
+			show(domain.RoleUser, prompt)
+			show(domain.RoleAssistant, "Использование: /session <идентификатор>")
+			return true
+		}
+		history, err := service.SwitchSession(m.ctx, fields[1])
+		if err != nil {
+			show(domain.RoleUser, prompt)
+			show(domain.Role("error"), err.Error())
+			return true
+		}
+		m.sessionID = fields[1]
+		m.messages = visibleHistory(history)
+		show(domain.RoleAssistant, "Открыта сессия: "+m.sessionID)
+		m.updateSessionOptions(service)
+	case "/new":
+		if len(fields) != 1 {
+			show(domain.RoleUser, prompt)
+			show(domain.RoleAssistant, "Использование: /new")
+			return true
+		}
+		id, err := service.NewSession(m.ctx)
+		if err != nil {
+			show(domain.RoleUser, prompt)
+			show(domain.Role("error"), err.Error())
+			return true
+		}
+		m.sessionID = id
+		m.messages = nil
+		show(domain.RoleAssistant, "Создана сессия: "+id)
+		m.updateSessionOptions(service)
+	}
+	return true
 }

@@ -3,6 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/controller"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/storage"
+	"github.com/jur4ikoff/jur4ik-harness.git/internal/tools"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -157,5 +161,45 @@ func TestContextStatusAppearsDuringRequest(t *testing.T) {
 	m = updated.(model)
 	if !strings.Contains(m.View().Content, "Подготовка контекста") {
 		t.Fatal("context status is not visible")
+	}
+}
+
+func TestSessionHistoryAndSwitching(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "chat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if _, err = store.Load(ctx, "old"); err != nil {
+		t.Fatal(err)
+	}
+	original := []domain.Message{{Role: domain.RoleUser, Content: "old question"}, {Role: domain.RoleAssistant, ToolCalls: []domain.ToolCall{{ID: "id", Name: "tool", Arguments: `{}`}}}, {Role: domain.RoleTool, ToolCallID: "id", Content: "internal tool output"}, {Role: domain.RoleAssistant, Content: "old answer"}}
+	if err = store.Append(ctx, "old", original); err != nil {
+		t.Fatal(err)
+	}
+	chat := controller.NewChat(nil, domain.EffortNone, tools.NewRegistry(), 2)
+	if err = chat.SetPersistence(ctx, store, "old"); err != nil {
+		t.Fatal(err)
+	}
+	session, history := chat.History()
+	m := model{ctx: ctx, chat: chat, input: textinput.New(), output: viewport.New(), sessionID: session, messages: visibleHistory(history)}
+	m.resize(80, 24)
+	m.refresh()
+	if !strings.Contains(m.output.GetContent(), "old question") || !strings.Contains(m.output.GetContent(), "old answer") || strings.Contains(m.output.GetContent(), "internal tool output") {
+		t.Fatalf("unexpected history %s", m.output.GetContent())
+	}
+	if !m.handleSessionCommand(chat, "/new") || m.sessionID == "old" || strings.Contains(m.messages[0].Content, "old answer") {
+		t.Fatal("new session did not replace history")
+	}
+	newID := m.sessionID
+	if !m.handleSessionCommand(chat, "/session old") || m.sessionID != "old" || !strings.Contains(m.messages[0].Content, "old question") {
+		t.Fatal("old session not restored")
+	}
+	if !m.handleSessionCommand(chat, "/sessions") || !strings.Contains(m.messages[len(m.messages)-1].Content, newID) {
+		t.Fatal("new session absent from list")
+	}
+	if !m.handleSessionCommand(chat, "/session missing") || m.sessionID != "old" {
+		t.Fatal("invalid session changed current session")
 	}
 }

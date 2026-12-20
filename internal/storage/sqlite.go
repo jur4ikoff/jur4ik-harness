@@ -79,3 +79,20 @@ func (s *Store) SaveMemory(ctx context.Context, id, content, model string, vecto
 	_, err = s.db.ExecContext(ctx, `INSERT INTO memories(session_id,content,model,embedding,created_at) VALUES(?,?,?,?,?)`, id, content, model, string(b), time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
+
+func (s *Store) Sessions(ctx context.Context) ([]domain.SessionInfo, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT s.id,s.created_at,COUNT(m.id) FROM sessions s LEFT JOIN messages m ON m.session_id=s.id GROUP BY s.id,s.created_at ORDER BY COALESCE(MAX(m.id),0) DESC,s.created_at DESC,s.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []domain.SessionInfo
+	for rows.Next() {
+		var item domain.SessionInfo
+		if err = rows.Scan(&item.ID, &item.CreatedAt, &item.MessageCount); err != nil {
+			return nil, err
+		}
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}

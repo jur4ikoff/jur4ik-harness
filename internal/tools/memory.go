@@ -31,7 +31,11 @@ func (t SaveMemory) Execute(ctx context.Context, raw json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
-	if err = t.Store.SaveMemory(ctx, t.Session, args.Content, t.Model, vector); err != nil {
+	session := domain.SessionFromContext(ctx)
+	if session == "" {
+		session = t.Session
+	}
+	if err = t.Store.SaveMemory(ctx, session, args.Content, t.Model, vector); err != nil {
 		return "", err
 	}
 	return "Memory saved", nil

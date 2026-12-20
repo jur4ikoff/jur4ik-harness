@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 type HistoryStore interface {
 	Load(context.Context, string) ([]domain.Message, error)
 	Append(context.Context, string, []domain.Message) error
+	Sessions(context.Context) ([]domain.SessionInfo, error)
 }
 
 func (c *Chat) SetPersistence(ctx context.Context, store HistoryStore, session string) error {
@@ -145,7 +148,7 @@ func (c *Chat) send(ctx context.Context, prompt string, emit func(domain.StreamC
 		c.history = append(c.history, user)
 	}
 	request := domain.CompletionRequest{Messages: messages, ReasoningEffort: c.effort, Model: c.model}
-	result, err := c.loop.Run(ctx, request, emit)
+	result, err := c.loop.Run(domain.WithSession(ctx, c.session), request, emit)
 	if result.History != nil {
 		if hasInstructions {
 			result.History = result.History[1:]
@@ -207,4 +210,65 @@ func (c *Chat) modelCommand(args []string) domain.Message {
 	}
 	message.Content = "Неизвестная модель. Доступные модели: " + strings.Join(c.models, ", ")
 	return message
+}
+
+func (c *Chat) History() (string, []domain.Message) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.session, append([]domain.Message(nil), c.history...)
+}
+func (c *Chat) Sessions(ctx context.Context) ([]domain.SessionInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.store == nil {
+		return nil, fmt.Errorf("история сессий недоступна")
+	}
+	return c.store.Sessions(ctx)
+}
+func (c *Chat) SwitchSession(ctx context.Context, id string) ([]domain.Message, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.store == nil {
+		return nil, fmt.Errorf("история сессий недоступна")
+	}
+	sessions, err := c.store.Sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	found := false
+	for _, session := range sessions {
+		if session.ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("сессия %q не найдена", id)
+	}
+	history, err := c.store.Load(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	c.session = id
+	c.history = history
+	return append([]domain.Message(nil), history...), nil
+}
+func (c *Chat) NewSession(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.store == nil {
+		return "", fmt.Errorf("история сессий недоступна")
+	}
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(random[:])
+	history, err := c.store.Load(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	c.session = id
+	c.history = history
+	return id, nil
 }

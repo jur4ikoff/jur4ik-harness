@@ -5,12 +5,32 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/agent"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/domain"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/instructions"
 	"github.com/jur4ikoff/jur4ik-harness.git/internal/skills"
 )
+
+type HistoryStore interface {
+	Load(context.Context, string) ([]domain.Message, error)
+	Append(context.Context, string, []domain.Message) error
+}
+
+func (c *Chat) SetPersistence(ctx context.Context, store HistoryStore, session string) error {
+	history, err := store.Load(ctx, session)
+	if err != nil {
+		return err
+	}
+	c.store = store
+	c.session = session
+	c.history = history
+	return nil
+}
+func (c *Chat) SetContextManager(prepare func(context.Context, domain.CompletionRequest) (domain.CompletionRequest, error)) {
+	c.loop.SetPrepare(prepare)
+}
 
 type Chat struct {
 	loop                      *agent.Loop
@@ -19,6 +39,11 @@ type Chat struct {
 	effort                    domain.ReasoningEffort
 	workspaceRoot, workingDir string
 	skillsRoot                string
+	store                     HistoryStore
+	session                   string
+	awaitReady                func(context.Context) error
+	model                     string
+	models                    []string
 }
 
 func NewChat(client domain.LLMProvider, effort domain.ReasoningEffort, tools domain.ToolRegistry, maxIterations int) *Chat {
@@ -27,10 +52,21 @@ func NewChat(client domain.LLMProvider, effort domain.ReasoningEffort, tools dom
 
 func (c *Chat) SetWorkspace(root, dir string) { c.workspaceRoot, c.workingDir = root, dir }
 
+func (c *Chat) SetReadyWaiter(wait func(context.Context) error) { c.awaitReady = wait }
+
 func (c *Chat) SetSkillsRoot(root string) { c.skillsRoot = root }
 
+func (c *Chat) SetModels(current string, names []string) {
+	c.model = current
+	c.models = append([]string(nil), names...)
+}
+
 func (c *Chat) Commands() []domain.Command {
-	return []domain.Command{{
+	modelOptions := make([]domain.CommandOption, 0, len(c.models))
+	for _, name := range c.models {
+		modelOptions = append(modelOptions, domain.CommandOption{Value: name, Description: "Модель LiteLLM"})
+	}
+	return []domain.Command{{Name: "/model", Description: "Выбор модели", Options: modelOptions}, {
 		Name: "/effort", Description: "Уровень рассуждений модели",
 		Options: []domain.CommandOption{
 			{Value: string(domain.EffortNone), Description: "Без рассуждений"},
@@ -55,8 +91,19 @@ func (c *Chat) send(ctx context.Context, prompt string, emit func(domain.StreamC
 	if err := ctx.Err(); err != nil {
 		return domain.Message{}, err
 	}
-	if fields := strings.Fields(prompt); len(fields) > 0 && fields[0] == "/effort" {
-		return c.effortCommand(fields[1:]), nil
+	if fields := strings.Fields(prompt); len(fields) > 0 {
+		switch fields[0] {
+		case "/effort":
+			return c.effortCommand(fields[1:]), nil
+		case "/model":
+			return c.modelCommand(fields[1:]), nil
+		}
+	}
+
+	if c.awaitReady != nil {
+		if err := c.awaitReady(ctx); err != nil {
+			return domain.Message{}, err
+		}
 	}
 
 	messages := append(c.history, domain.Message{Role: domain.RoleUser, Content: prompt})
@@ -90,11 +137,30 @@ func (c *Chat) send(ctx context.Context, prompt string, emit func(domain.StreamC
 			}
 		}
 	}
-	request := domain.CompletionRequest{Messages: messages, ReasoningEffort: c.effort}
+	if c.store != nil {
+		user := domain.Message{Role: domain.RoleUser, Content: prompt}
+		if err := c.store.Append(ctx, c.session, []domain.Message{user}); err != nil {
+			return domain.Message{}, fmt.Errorf("save message: %w", err)
+		}
+		c.history = append(c.history, user)
+	}
+	request := domain.CompletionRequest{Messages: messages, ReasoningEffort: c.effort, Model: c.model}
 	result, err := c.loop.Run(ctx, request, emit)
 	if result.History != nil {
 		if hasInstructions {
 			result.History = result.History[1:]
+		}
+		previous := len(c.history)
+		if c.store == nil {
+			previous = 0
+		}
+		if c.store != nil && len(result.History) > previous {
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			saveErr := c.store.Append(saveCtx, c.session, result.History[previous:])
+			cancel()
+			if saveErr != nil {
+				return domain.Message{}, fmt.Errorf("save conversation: %w", saveErr)
+			}
 		}
 		c.history = result.History
 	}
@@ -121,5 +187,24 @@ func (c *Chat) effortCommand(args []string) domain.Message {
 	default:
 		message.Content = usage
 	}
+	return message
+}
+
+func (c *Chat) modelCommand(args []string) domain.Message {
+	message := domain.Message{Role: domain.RoleAssistant}
+	if len(args) == 0 {
+		message.Content = fmt.Sprintf("Текущая модель: %s\nДоступные модели: %s\nИспользование: /model <имя>", c.model, strings.Join(c.models, ", "))
+		return message
+	}
+	if len(args) == 1 {
+		for _, name := range c.models {
+			if name == args[0] {
+				c.model = name
+				message.Content = "Модель установлена: " + name
+				return message
+			}
+		}
+	}
+	message.Content = "Неизвестная модель. Доступные модели: " + strings.Join(c.models, ", ")
 	return message
 }

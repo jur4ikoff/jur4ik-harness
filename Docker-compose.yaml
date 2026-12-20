@@ -21,12 +21,15 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD:?Set LITELLM_DB_PASSWORD in .env}@litellm-db:5432/litellm
+      CHATGPT_TOKEN_DIR: /var/lib/litellm/chatgpt
     depends_on:
       litellm-db:
         condition: service_healthy
     volumes:
-      - ./chart/litellm/config.yaml:/app/config.yaml:ro
+      - ${LITELLM_CONFIG_PATH:-./chart/litellm/config.yaml}:/app/config.yaml:ro
+      - litellm-chatgpt-auth:/var/lib/litellm/chatgpt
     command: ["--config", "/app/config.yaml"]
 
 volumes:
   litellm-data:
+  litellm-chatgpt-auth:

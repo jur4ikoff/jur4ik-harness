@@ -68,3 +68,25 @@ func TestCommandSearchAndSelection(t *testing.T) {
 		t.Fatal("editing the query must reopen the matching menu")
 	}
 }
+
+func TestModelCommandOffersConfiguredRoutes(t *testing.T) {
+	chat := controller.NewChat(nil, domain.EffortNone, tools.NewRegistry(), agent.DefaultMaxIterations)
+	chat.SetModels("qwen-local", []string{"chatgpt-subscription", "qwen-local"})
+	m := model{ctx: context.Background(), chat: chat, commands: chat.Commands(), input: textinput.New(), output: viewport.New()}
+	m.resize(80, 24)
+	m.input.SetValue("/model ")
+	suggestions := m.commandSuggestions()
+	if len(suggestions) != 2 || suggestions[0].value != "/model chatgpt-subscription" {
+		t.Fatalf("unexpected suggestions: %+v", suggestions)
+	}
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(model)
+	if cmd == nil {
+		t.Fatal("selection not submitted")
+	}
+	updated, _ = m.Update(cmd())
+	m = updated.(model)
+	if !strings.Contains(m.messages[len(m.messages)-1].Content, "chatgpt-subscription") {
+		t.Fatal("model selection not applied")
+	}
+}

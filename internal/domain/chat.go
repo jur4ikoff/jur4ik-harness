@@ -41,6 +41,8 @@ const (
 )
 
 type CompletionRequest struct {
+	Model           string
+	MaxTokens       int
 	Messages        []Message
 	Tools           []ToolDefinition
 	ReasoningEffort ReasoningEffort
@@ -56,6 +58,7 @@ type CompletionResponse struct {
 }
 
 type StreamChunk struct {
+	Status   string
 	Model    string
 	Text     string
 	ToolCall *ToolCall
@@ -107,4 +110,8 @@ func ParseReasoningEffort(value string) (ReasoningEffort, error) {
 type LLMProvider interface {
 	Complete(ctx context.Context, request CompletionRequest) (CompletionResponse, error)
 	Stream(ctx context.Context, request CompletionRequest, emit func(StreamChunk)) (CompletionResponse, error)
+}
+
+type Embedder interface {
+	Embed(context.Context, string, string) ([]float64, error)
 }

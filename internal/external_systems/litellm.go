@@ -33,7 +33,11 @@ func NewLiteLLM(baseURL, model, apiKey string) Client {
 }
 
 func (l *LiteLLM) request(ctx context.Context, request domain.CompletionRequest, stream bool) (*http.Response, error) {
-	payload := chatRequest{Model: l.model, Stream: stream, ReasoningEffort: request.ReasoningEffort}
+	model := request.Model
+	if model == "" {
+		model = l.model
+	}
+	payload := chatRequest{Model: model, Stream: stream, ReasoningEffort: request.ReasoningEffort, MaxTokens: request.MaxTokens}
 	for _, message := range request.Messages {
 		payload.Messages = append(payload.Messages, encodeMessage(message))
 	}
@@ -82,7 +86,7 @@ func (l *LiteLLM) Complete(ctx context.Context, request domain.CompletionRequest
 	}
 	choice := result.Choices[0]
 	message := decodeMessage(choice.Message)
-	message.Model = l.responseModel(resp, result.Model)
+	message.Model = l.responseModel(resp, result.Model, request.Model)
 	return domain.CompletionResponse{
 		ID: result.ID, Model: result.Model, Message: message,
 		FinishReason: choice.FinishReason, Usage: result.Usage.domainUsage(), CostUSD: responseCost(resp),
@@ -110,7 +114,7 @@ func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, 
 		if line == "[DONE]" {
 			result.Message.Content = content.String()
 			result.Message.ReasoningContent = reasoning.String()
-			result.Message.Model = l.responseModel(resp, result.Model)
+			result.Message.Model = l.responseModel(resp, result.Model, request.Model)
 			indexes := make([]int, 0, len(calls))
 			for index := range calls {
 				indexes = append(indexes, index)
@@ -150,7 +154,7 @@ func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, 
 			if text := delta.Content; text != "" {
 				content.WriteString(text)
 				if emit != nil {
-					emit(domain.StreamChunk{Model: l.responseModel(resp, result.Model), Text: text})
+					emit(domain.StreamChunk{Model: l.responseModel(resp, result.Model, request.Model), Text: text})
 				}
 			}
 			for _, fragment := range delta.ToolCalls {
@@ -170,12 +174,15 @@ func (l *LiteLLM) Stream(ctx context.Context, request domain.CompletionRequest, 
 	return domain.CompletionResponse{}, io.ErrUnexpectedEOF
 }
 
-func (l *LiteLLM) responseModel(resp *http.Response, reported string) string {
+func (l *LiteLLM) responseModel(resp *http.Response, reported, selected string) string {
 	if name := resp.Header.Get("x-litellm-model-name"); name != "" {
 		return name
 	}
 	if reported != "" {
 		return reported
+	}
+	if selected != "" {
+		return selected
 	}
 	return l.model
 }
@@ -190,4 +197,39 @@ func responseCost(resp *http.Response) *float64 {
 		return nil
 	}
 	return &cost
+}
+
+// Embed sends embedding requests through the configured LiteLLM gateway.
+func (l *LiteLLM) Embed(ctx context.Context, model, input string) ([]float64, error) {
+	body, err := json.Marshal(map[string]string{"model": model, "input": input})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.baseURL+"/v1/embeddings", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+l.apiKey)
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("LiteLLM embeddings: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("LiteLLM embeddings: %s: %s", resp.Status, b)
+	}
+	var result struct {
+		Data []struct {
+			Embedding []float64 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err = json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, err
+	}
+	if len(result.Data) != 1 || len(result.Data[0].Embedding) == 0 {
+		return nil, fmt.Errorf("LiteLLM returned no embedding")
+	}
+	return result.Data[0].Embedding, nil
 }

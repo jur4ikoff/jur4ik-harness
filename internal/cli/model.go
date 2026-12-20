@@ -17,6 +17,7 @@ var (
 	muted          = lipgloss.Color("#7cb7bc")
 	label          = lipgloss.NewStyle().Bold(true).Foreground(blue)
 	assistantLabel = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF"))
+	errorLabel     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FF7777"))
 )
 
 const logo = `     _              _  _   _ _
@@ -37,6 +38,7 @@ type chunkMsg struct {
 	text      string
 	model     string
 	tool      string
+	status    string
 }
 
 type model struct {
@@ -156,7 +158,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, func() tea.Msg {
 				if streaming, ok := m.chat.(domain.StreamingChat); ok && m.emit != nil {
 					message, err := streaming.Stream(requestCtx, prompt, func(chunk domain.StreamChunk) {
-						event := chunkMsg{requestID: requestID, text: chunk.Text, model: chunk.Model}
+						event := chunkMsg{requestID: requestID, text: chunk.Text, model: chunk.Model, status: chunk.Status}
 						if chunk.ToolCall != nil {
 							event.tool = chunk.ToolCall.Name
 						}
@@ -174,7 +176,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case chunkMsg:
 		if m.cancelRequest != nil && msg.requestID == m.requestID {
-			if msg.tool != "" {
+			if msg.status != "" {
+				m.status = msg.status
+			} else if msg.tool != "" {
 				m.partial = ""
 				m.partialModel = ""
 				m.status = "Инструмент: " + msg.tool
@@ -198,7 +202,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.partialModel = ""
 		m.status = ""
 		if msg.err != nil {
-			m.status = msg.err.Error()
+			m.messages = append(m.messages, domain.Message{Role: domain.Role("error"), Content: msg.err.Error()})
 		} else {
 			m.messages = append(m.messages, msg.message)
 		}
@@ -243,6 +247,8 @@ func (m *model) refresh() {
 		name := label.Render("Вы")
 		if message.Role == domain.RoleAssistant {
 			name = assistantLabel.Render(m.assistantName(message.Model))
+		} else if message.Role == domain.Role("error") {
+			name = errorLabel.Render("Ошибка")
 		}
 		lines = append(lines, name+"\n"+message.Content)
 	}

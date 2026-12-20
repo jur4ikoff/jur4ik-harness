@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -125,5 +126,36 @@ func TestAssistantLabelUsesModelName(t *testing.T) {
 	r, g, b, _ := assistantLabel.GetForeground().RGBA()
 	if r != 0xffff || g != 0xffff || b != 0xffff {
 		t.Fatal("assistant label must be white")
+	}
+}
+
+func TestErrorsAppearInConversation(t *testing.T) {
+	m := model{ctx: context.Background(), chat: chatFunc(func(context.Context, string) (domain.Message, error) {
+		return domain.Message{}, errors.New("context budget exceeded")
+	}), input: textinput.New(), output: viewport.New()}
+	m.resize(80, 24)
+	m.input.SetValue("hello")
+	updated, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = updated.(model)
+	updated, _ = m.Update(cmd())
+	m = updated.(model)
+	content := m.output.GetContent()
+	if !strings.Contains(content, "hello") || !strings.Contains(content, "Ошибка") || !strings.Contains(content, "context budget exceeded") {
+		t.Fatalf("missing error in conversation: %s", content)
+	}
+	if m.status != "" {
+		t.Fatalf("error remained in footer: %s", m.status)
+	}
+}
+
+func TestContextStatusAppearsDuringRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := model{ctx: ctx, input: textinput.New(), output: viewport.New(), cancelRequest: cancel, requestID: 1}
+	m.resize(100, 24)
+	updated, _ := m.Update(chunkMsg{requestID: 1, status: "Подготовка контекста"})
+	m = updated.(model)
+	if !strings.Contains(m.View().Content, "Подготовка контекста") {
+		t.Fatal("context status is not visible")
 	}
 }

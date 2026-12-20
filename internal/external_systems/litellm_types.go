@@ -38,6 +38,7 @@ type chatTool struct {
 }
 
 type chatRequest struct {
+	MaxTokens       int                    `json:"max_tokens,omitempty"`
 	Model           string                 `json:"model"`
 	Messages        []chatMessage          `json:"messages"`
 	Tools           []chatTool             `json:"tools,omitempty"`

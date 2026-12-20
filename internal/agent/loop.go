@@ -22,10 +22,15 @@ type Loop struct {
 	llmClient     domain.LLMProvider
 	tools         domain.ToolRegistry
 	maxIterations int
+	prepare       func(context.Context, domain.CompletionRequest) (domain.CompletionRequest, error)
 }
 
 func NewLoop(client domain.LLMProvider, tools domain.ToolRegistry, maxIterations int) *Loop {
 	return &Loop{llmClient: client, tools: tools, maxIterations: maxIterations}
+}
+
+func (l *Loop) SetPrepare(f func(context.Context, domain.CompletionRequest) (domain.CompletionRequest, error)) {
+	l.prepare = f
 }
 
 func (l *Loop) Run(ctx context.Context, request domain.CompletionRequest, emit func(domain.StreamChunk)) (Result, error) {
@@ -37,12 +42,23 @@ func (l *Loop) Run(ctx context.Context, request domain.CompletionRequest, emit f
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
+		modelRequest := request
+		if l.prepare != nil {
+			if emit != nil {
+				emit(domain.StreamChunk{Status: "Подготовка контекста: при необходимости сжимается история"})
+			}
+			var err error
+			modelRequest, err = l.prepare(ctx, request)
+			if err != nil {
+				return result, err
+			}
+		}
 		var response domain.CompletionResponse
 		var err error
 		if emit == nil {
-			response, err = l.llmClient.Complete(ctx, request)
+			response, err = l.llmClient.Complete(ctx, modelRequest)
 		} else {
-			response, err = l.llmClient.Stream(ctx, request, emit)
+			response, err = l.llmClient.Stream(ctx, modelRequest, emit)
 		}
 		if err != nil {
 			return result, err

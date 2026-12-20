@@ -1,0 +1,10 @@
+{
+  "servers": {
+    "gitlab": {
+      "url": "${GITLAB_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${GITLAB_MCP_TOKEN}"
+      }
+    }
+  }
+}

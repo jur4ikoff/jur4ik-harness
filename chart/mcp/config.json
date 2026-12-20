@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "github": {
+      "url": "${GITHUB_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_MCP_TOKEN}",
+        "X-MCP-Tools": "${GITHUB_MCP_TOOLS}"
+      }
+    }
+  }
+}

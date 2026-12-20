@@ -1,13 +1,10 @@
 model_list:
-  # - model_name: gpt
-    # litellm_params:
-    #   model: openai/gpt-4o
-    #   api_key: os.environ/OPENAI_API_KEY
-
-  # - model_name: deepseek
-  #   litellm_params:
-  #     model: deepseek/deepseek-chat
-  #     api_key: os.environ/DEEPSEEK_API_KEY
+  - model_name: chatgpt-subscription
+    litellm_params:
+      model: chatgpt/gpt-6.1-terra
+    model_info:
+      mode: responses
+      supports_function_calling: true
 
   - model_name: qwen-local
     litellm_params:

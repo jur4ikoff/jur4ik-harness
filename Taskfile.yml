@@ -22,6 +22,18 @@ tasks:
       - mkdir -p bin
       - go build -o bin/app ./cmd
 
+  chatgpt-login:
+    desc: Authorize ChatGPT for LiteLLM using the device code flow
+    cmds:
+      - >-
+        docker compose -f Docker-compose.yaml run --rm --no-deps
+        --user 0:0 --entrypoint sh litellm
+        -c 'chown 65532:65532 /var/lib/litellm/chatgpt'
+      - >-
+        docker compose -f Docker-compose.yaml run --rm --no-deps
+        --entrypoint python litellm
+        -c 'from litellm.llms.chatgpt.authenticator import Authenticator; Authenticator().get_access_token()'
+
   llm-up:
     desc: Download the configured model if needed and start Ollama
     preconditions:
@@ -38,6 +50,6 @@ tasks:
 
   up:
     desc: Start Ollama and LiteLLM
-    deps: [llm-up]
+    deps: [llm-up, chatgpt-login]
     cmds:
       - docker compose -f Docker-compose.yaml up -d litellm

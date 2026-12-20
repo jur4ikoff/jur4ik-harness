@@ -78,3 +78,84 @@ func TestChatIncludesCurrentInstructionsAndSkillCatalog(t *testing.T) {
 		}
 	}
 }
+
+type memoryHistory struct{ messages []domain.Message }
+
+func (s *memoryHistory) Load(_ context.Context, _ string) ([]domain.Message, error) {
+	return append([]domain.Message(nil), s.messages...), nil
+}
+func (s *memoryHistory) Append(_ context.Context, _ string, messages []domain.Message) error {
+	s.messages = append(s.messages, messages...)
+	return nil
+}
+func TestChatRestoresHistory(t *testing.T) {
+	store := &memoryHistory{}
+	firstModel := &captureModel{}
+	first := controller.NewChat(firstModel, domain.EffortNone, tools.NewRegistry(), 2)
+	if err := first.SetPersistence(context.Background(), store, "session"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Send(context.Background(), "first"); err != nil {
+		t.Fatal(err)
+	}
+	secondModel := &captureModel{}
+	second := controller.NewChat(secondModel, domain.EffortNone, tools.NewRegistry(), 2)
+	if err := second.SetPersistence(context.Background(), store, "session"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Send(context.Background(), "second"); err != nil {
+		t.Fatal(err)
+	}
+	messages := secondModel.requests[0].Messages
+	if len(messages) != 3 || messages[0].Content != "first" || messages[1].Content != "done" || messages[2].Content != "second" || len(store.messages) != 4 {
+		t.Fatalf("restored: %+v stored %+v", messages, store.messages)
+	}
+}
+
+func TestChatWaitsForToolsAndSupportsCancellation(t *testing.T) {
+	model := &captureModel{}
+	chat := controller.NewChat(model, domain.EffortNone, tools.NewRegistry(), 2)
+	ready := make(chan struct{})
+	chat.SetReadyWaiter(func(ctx context.Context) error {
+		select {
+		case <-ready:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := chat.Send(ctx, "cancelled"); err != context.Canceled {
+		t.Fatalf("cancellation: %v", err)
+	}
+	close(ready)
+	if _, err := chat.Send(context.Background(), "ready"); err != nil || len(model.requests) != 1 {
+		t.Fatalf("request after readiness: %v", err)
+	}
+}
+
+func TestModelCommandSelectsRoute(t *testing.T) {
+	model := &captureModel{}
+	chat := controller.NewChat(model, domain.EffortNone, tools.NewRegistry(), 2)
+	chat.SetModels("qwen-local", []string{"qwen-local", "chatgpt-subscription"})
+	result, err := chat.Send(context.Background(), "/model chatgpt-subscription")
+	if err != nil || !strings.Contains(result.Content, "chatgpt-subscription") || len(model.requests) != 0 {
+		t.Fatalf("select: %+v %v", result, err)
+	}
+	if _, err = chat.Send(context.Background(), "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if model.requests[0].Model != "chatgpt-subscription" {
+		t.Fatalf("wrong model: %+v", model.requests[0])
+	}
+	if _, err = chat.Send(context.Background(), "/model unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = chat.Send(context.Background(), "again"); err != nil {
+		t.Fatal(err)
+	}
+	if model.requests[1].Model != "chatgpt-subscription" {
+		t.Fatal("invalid model changed selection")
+	}
+}

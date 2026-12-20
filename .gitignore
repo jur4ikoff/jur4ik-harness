@@ -1,3 +1,6 @@
 .env
 /bin/
 
+/harness.db
+/harness.db-shm
+/harness.db-wal

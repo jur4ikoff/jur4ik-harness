@@ -50,6 +50,6 @@ tasks:
 
   up:
     desc: Start Ollama and LiteLLM
-    deps: [llm-up, chatgpt-login]
+    deps: [llm-up]
     cmds:
       - docker compose -f Docker-compose.yaml up -d litellm
